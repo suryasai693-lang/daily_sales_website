@@ -1,4 +1,5 @@
     let items = [];
+    let saleCart = [];
 
 
     // =======================================
@@ -327,6 +328,9 @@
             "change",
             function () {
 
+                saleCart = [];
+                renderSaleCart();
+
                 const salesItem =
                     document.getElementById(
                         "salesItem"
@@ -383,139 +387,114 @@
     // SAVE SALE
     // =======================================
 
-    async function saveSale() {
+    function addSaleItem() {
+        const date = document.getElementById("salesDate").value;
+        const itemName = document.getElementById("salesItem").value;
+        const quantity = Number(document.getElementById("salesQuantity").value);
+        const availableStock = Number(document.getElementById("availableStock").value);
+        const selectedItem = items.find(item => item.name === itemName);
 
-        const date =
-            document.getElementById(
-                "salesDate"
-            ).value;
-
-
-        const item =
-            document.getElementById(
-                "salesItem"
-            ).value;
-
-
-        const price =
-            Number(
-                document.getElementById(
-                    "salesPrice"
-                ).value
-            );
-
-
-        const quantity =
-            Number(
-                document.getElementById(
-                    "salesQuantity"
-                ).value
-            );
-
-
-        const saleValue =
-            price * quantity;
-
-
-        if (
-            !date ||
-            !item ||
-            quantity <= 0
-        ) {
-
-            alert(
-                "Please enter all sales details."
-            );
-
+        if (!date || !selectedItem || !Number.isInteger(quantity) || quantity <= 0) {
+            alert("Select a sales date and item, then enter a whole-number quantity.");
             return;
-
         }
 
+        const cartItem = saleCart.find(item => item.item === itemName);
+        const requestedQuantity = quantity + (cartItem ? cartItem.quantity : 0);
+        if (!Number.isFinite(availableStock) || requestedQuantity > availableStock) {
+            alert("The quantity exceeds the available stock.");
+            return;
+        }
+
+        if (cartItem) {
+            cartItem.quantity = requestedQuantity;
+        } else {
+            saleCart.push({ item: itemName, price: Number(selectedItem.price), quantity });
+        }
+
+        renderSaleCart();
+        document.getElementById("salesItem").value = "";
+        document.getElementById("salesPrice").value = "";
+        document.getElementById("availableStock").value = "";
+        document.getElementById("salesQuantity").value = "";
+        document.getElementById("saleValue").value = "";
+    }
+
+    function renderSaleCart() {
+        const tableBody = document.getElementById("saleCart");
+        const totalElement = document.getElementById("saleCartTotal");
+        if (!tableBody || !totalElement) return;
+
+        tableBody.replaceChildren();
+        if (saleCart.length === 0) {
+            const row = tableBody.insertRow();
+            const cell = row.insertCell();
+            cell.colSpan = 5;
+            cell.textContent = "No items added yet.";
+        }
+
+        let total = 0;
+        saleCart.forEach((item, index) => {
+            const row = tableBody.insertRow();
+            row.insertCell().textContent = item.item;
+            row.insertCell().textContent = item.price.toFixed(2);
+            row.insertCell().textContent = String(item.quantity);
+            const lineTotal = item.price * item.quantity;
+            total += lineTotal;
+            row.insertCell().textContent = lineTotal.toFixed(2);
+
+            const actionCell = row.insertCell();
+            const removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.className = "secondary-button";
+            removeButton.textContent = "Remove";
+            removeButton.addEventListener("click", () => {
+                saleCart.splice(index, 1);
+                renderSaleCart();
+            });
+            actionCell.appendChild(removeButton);
+        });
+
+        totalElement.textContent = total.toFixed(2);
+    }
+
+    async function saveSale() {
+        const date = document.getElementById("salesDate").value;
+        const message = document.getElementById("message");
+        if (!date || saleCart.length === 0) {
+            alert("Select a sales date and add at least one item.");
+            return;
+        }
 
         try {
-
-            const response =
-                await fetch(
-                    "/save-sale",
-                    {
-
-                        method: "POST",
-
-                        headers: {
-
-                            "Content-Type":
-                                "application/json"
-
-                        },
-
-                        body: JSON.stringify({
-
-                            date:
-                                date,
-
-                            item:
-                                item,
-
-                            price:
-                                price,
-
-                            quantity:
-                                quantity,
-
-                            saleValue:
-                                saleValue
-
-                        })
-
-                    }
-                );
-
-
-            const result =
-                await response.json();
-
-
-            const message =
-                document.getElementById(
-                    "message"
-                );
-
+            const response = await fetch("/save-sales", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ date, items: saleCart })
+            });
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+                throw new Error(result.message || "Unable to save sale.");
+            }
 
             if (message) {
-
-                message.textContent =
-                    result.message;
-
+                message.textContent = result.message;
+                message.className = "success-message";
             }
-
-
-            if (result.success) {
-
-                document.getElementById(
-                    "salesQuantity"
-                ).value = "";
-
-                document.getElementById(
-                    "saleValue"
-                ).value = "";
-
+            saleCart = [];
+            renderSaleCart();
+            document.getElementById("salesItem").value = "";
+            document.getElementById("salesPrice").value = "";
+            document.getElementById("availableStock").value = "";
+            document.getElementById("salesQuantity").value = "";
+            document.getElementById("saleValue").value = "";
+        } catch (error) {
+            console.error("SAVE SALE ERROR:", error);
+            if (message) {
+                message.textContent = error.message;
+                message.className = "error-message";
             }
-
         }
-
-        catch (error) {
-
-            console.error(
-                "SAVE SALE ERROR:",
-                error
-            );
-
-            alert(
-                "Error saving sale."
-            );
-
-        }
-
     }
 
 

@@ -710,7 +710,7 @@ app.get(
                     );
 
 
-                if (!itemName) {
+                if (!itemName || getText(row.getCell(4).value).toUpperCase() === "INACTIVE") {
 
                     continue;
 
@@ -849,39 +849,18 @@ app.delete("/items/:itemName", async (req, res) => {
             return res.status(404).json({ success: false, message: "Item not found." });
         }
 
-        const deletedName = getText(itemMaster.getRow(itemRowNumber).getCell(1).value);
-        const removedRecords = {};
-        const itemColumns = [
-            ["SALES", 3],
-            ["SUPPLY", 3],
-            ["MONTHLY_STOCK", 2]
-        ];
-
-        for (const [sheetName, itemColumn] of itemColumns) {
-            const sheet = workbook.getWorksheet(sheetName);
-            if (!sheet) continue;
-
-            const rowsToDelete = [];
-            sheet.eachRow((row, rowNumber) => {
-                if (rowNumber > 1 && getText(row.getCell(itemColumn).value).toLowerCase() === deletedName.toLowerCase()) {
-                    rowsToDelete.push(rowNumber);
-                }
-            });
-
-            rowsToDelete.reverse().forEach(rowNumber => sheet.spliceRows(rowNumber, 1));
-            removedRecords[sheetName] = rowsToDelete.length;
+        const itemRow = itemMaster.getRow(itemRowNumber);
+        const deletedName = getText(itemRow.getCell(1).value);
+        if (!getText(itemMaster.getRow(1).getCell(4).value)) {
+            itemMaster.getRow(1).getCell(4).value = "STATUS";
         }
-
-        itemMaster.spliceRows(itemRowNumber, 1);
+        itemRow.getCell(4).value = "INACTIVE";
         await workbook.xlsx.writeFile(filePath);
-        await rebuildAllReports();
         await uploadExcelToGitHub(fs.readFileSync(filePath));
 
-        const removedSales = removedRecords.SALES || 0;
-        const removedSupplies = removedRecords.SUPPLY || 0;
         res.json({
             success: true,
-            message: `"${deletedName}" and all its history were permanently deleted (${removedSales} sales, ${removedSupplies} supply records).`
+            message: `"${deletedName}" was removed from the item list. Its sales, supply, and stock history has been preserved.`
         });
     }
     catch (error) {
@@ -2508,6 +2487,86 @@ app.post(
     }
 );
 
+app.post("/save-sales", async (req, res) => {
+    try {
+        const { date, items: saleItems } = req.body || {};
+        if (typeof date !== "string" || !Array.isArray(saleItems) || saleItems.length === 0) {
+            return res.status(400).json({ success: false, message: "Add at least one item to the sale." });
+        }
+
+        const month = String(date).substring(0, 7);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !month) {
+            return res.status(400).json({ success: false, message: "Enter a valid sales date." });
+        }
+
+        const normalizedItems = new Map();
+        for (const sale of saleItems) {
+            const item = getText(sale && sale.item);
+            const price = Number(sale && sale.price);
+            const quantity = Number(sale && sale.quantity);
+            if (!item || !Number.isFinite(price) || price <= 0 ||
+                !Number.isInteger(quantity) || quantity <= 0) {
+                return res.status(400).json({ success: false, message: "Each item needs a valid price and whole-number quantity." });
+            }
+
+            const existing = normalizedItems.get(item.toLowerCase());
+            if (existing && existing.price !== price) {
+                return res.status(400).json({ success: false, message: `The price for "${item}" changed. Please reload the item and try again.` });
+            }
+            if (existing) {
+                existing.quantity += quantity;
+            } else {
+                normalizedItems.set(item.toLowerCase(), { item, price, quantity });
+            }
+        }
+
+        await downloadExcelFromGitHub();
+        const workbook = new ExcelJS.Workbook();
+        await workbook.xlsx.readFile(filePath);
+
+        const itemMaster = workbook.getWorksheet("ITEM_MASTER");
+        let salesSheet = workbook.getWorksheet("SALES");
+        if (!itemMaster) {
+            return res.status(500).json({ success: false, message: "Item sheet is missing." });
+        }
+        if (!salesSheet) {
+            salesSheet = workbook.addWorksheet("SALES");
+        }
+        if (salesSheet.rowCount === 0) {
+            salesSheet.addRow(["DATE", "MONTH", "ITEM NAME", "UNIT PRICE", "QUANTITY", "SALE VALUE"]);
+        }
+
+        for (const sale of normalizedItems.values()) {
+            let itemIsActive = false;
+            itemMaster.eachRow((row, rowNumber) => {
+                if (rowNumber > 1 &&
+                    getText(row.getCell(1).value).toLowerCase() === sale.item.toLowerCase() &&
+                    getText(row.getCell(4).value).toUpperCase() !== "INACTIVE") {
+                    itemIsActive = true;
+                }
+            });
+            if (!itemIsActive) {
+                return res.status(400).json({ success: false, message: `"${sale.item}" is no longer available. Remove it from the sale and try again.` });
+            }
+        }
+
+        for (const sale of normalizedItems.values()) {
+            salesSheet.addRow([date, month, sale.item, sale.price, sale.quantity, sale.price * sale.quantity]);
+        }
+
+        await rebuildMonthlyStock(workbook, month);
+        await rebuildDailySalesReport(workbook);
+        const updatedBuffer = Buffer.from(await workbook.xlsx.writeBuffer());
+        fs.writeFileSync(filePath, updatedBuffer);
+        await uploadExcelToGitHubOnly(updatedBuffer);
+
+        res.json({ success: true, message: `Sale saved successfully (${normalizedItems.size} item${normalizedItems.size === 1 ? "" : "s"}).` });
+    } catch (error) {
+        console.error("SAVE MULTI-ITEM SALE ERROR:", error);
+        res.status(500).json({ success: false, message: "Error saving sale: " + error.message });
+    }
+});
+
 
 // =====================================================
 // DELETE SALE
@@ -3693,6 +3752,7 @@ app.get(
             // =============================================
 
             let totalItems = 0;
+            const activeItems = new Set();
 
 
             if (itemSheet) {
@@ -3703,21 +3763,14 @@ app.get(
                     rowNumber++
                 ) {
 
-                    const itemName =
-                        getText(
-                            itemSheet
-                                .getRow(
-                                    rowNumber
-                                )
-                                .getCell(1)
-                                .value
-                        );
+                    const itemRow = itemSheet.getRow(rowNumber);
+                    const itemName = getText(itemRow.getCell(1).value);
+                    const isInactive = getText(itemRow.getCell(4).value).toUpperCase() === "INACTIVE";
 
 
-                    if (itemName) {
-
+                    if (itemName && !isInactive) {
                         totalItems++;
-
+                        activeItems.add(itemName.toLowerCase());
                     }
 
                 }
@@ -3846,6 +3899,10 @@ app.get(
 
                     }
 
+                    const itemName = getText(row.getCell(2).value);
+                    if (!activeItems.has(itemName.toLowerCase())) {
+                        continue;
+                    }
 
                     const closingStock =
                         Number(
@@ -3939,6 +3996,18 @@ app.get(
                     "MONTHLY_STOCK"
                 );
 
+            const activeItems = new Set();
+            const itemSheet = workbook.getWorksheet("ITEM_MASTER");
+            if (itemSheet) {
+                itemSheet.eachRow((row, rowNumber) => {
+                    const itemName = getText(row.getCell(1).value);
+                    const isInactive = getText(row.getCell(4).value).toUpperCase() === "INACTIVE";
+                    if (rowNumber > 1 && itemName && !isInactive) {
+                        activeItems.add(itemName.toLowerCase());
+                    }
+                });
+            }
+
 
             if (!stockSheet) {
 
@@ -4004,7 +4073,7 @@ app.get(
                     );
 
 
-                if (!itemName) {
+                if (!itemName || !activeItems.has(itemName.toLowerCase())) {
 
                     continue;
 
