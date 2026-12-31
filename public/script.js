@@ -22,6 +22,26 @@
             items =
                 await response.json();
 
+            const itemNameCollator =
+                new Intl.Collator(
+                    "en",
+                    {
+                        sensitivity:
+                            "base",
+                        numeric:
+                            true
+                    }
+                );
+
+
+            items.sort(
+                (left, right) =>
+                    itemNameCollator.compare(
+                        left.name,
+                        right.name
+                    )
+            );
+
 
             // ===================================
             // SALES DROPDOWN

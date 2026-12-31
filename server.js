@@ -744,6 +744,26 @@ app.get(
 
             }
 
+            const itemNameCollator =
+                new Intl.Collator(
+                    "en",
+                    {
+                        sensitivity:
+                            "base",
+                        numeric:
+                            true
+                    }
+                );
+
+
+            items.sort(
+                (left, right) =>
+                    itemNameCollator.compare(
+                        left.name,
+                        right.name
+                    )
+            );
+
 
             res.json(
                 items
@@ -2551,7 +2571,35 @@ app.post("/save-sales", async (req, res) => {
         }
 
         for (const sale of normalizedItems.values()) {
-            salesSheet.addRow([date, month, sale.item, sale.price, sale.quantity, sale.price * sale.quantity]);
+            const matchingRows = [];
+            for (let rowNumber = 2; rowNumber <= salesSheet.rowCount; rowNumber++) {
+                const row = salesSheet.getRow(rowNumber);
+                if (getDate(row.getCell(1).value) === date &&
+                    getText(row.getCell(3).value).toLowerCase() === sale.item.toLowerCase() &&
+                    Number(row.getCell(4).value || 0) === sale.price) {
+                    matchingRows.push({
+                        row,
+                        rowNumber
+                    });
+                }
+            }
+
+            if (matchingRows.length === 0) {
+                salesSheet.addRow([date, month, sale.item, sale.price, sale.quantity, sale.price * sale.quantity]);
+                continue;
+            }
+
+            const targetRow = matchingRows[0].row;
+            const totalQuantity = matchingRows.reduce(
+                (total, match) => total + Number(match.row.getCell(5).value || 0),
+                sale.quantity
+            );
+            targetRow.getCell(5).value = totalQuantity;
+            targetRow.getCell(6).value = sale.price * totalQuantity;
+
+            matchingRows.slice(1).reverse().forEach(match => {
+                salesSheet.spliceRows(match.rowNumber, 1);
+            });
         }
 
         await rebuildMonthlyStock(workbook, month);
@@ -2819,8 +2867,7 @@ app.put(
 
             }
 
-            let foundSale = false;
-            let salePrice = 0;
+            const originalRows = [];
             let newItemPrice;
             let updatedItem = newItem;
 
@@ -2841,70 +2888,18 @@ app.put(
                 }
             }
 
-            for (
-                let rowNumber = 2;
-                rowNumber <= salesSheet.rowCount;
-                rowNumber++
-            ) {
-
-                const row =
-                    salesSheet.getRow(rowNumber);
-
-                const rowDate =
-                    getDate(row.getCell(1).value);
-
-                const rowItem =
-                    getText(row.getCell(3).value);
-
-                if (
-                    rowDate === originalDate &&
-                    rowItem === originalItem
-                ) {
-
-                    const conflictingSale = salesSheet.getRows(2, salesSheet.rowCount - 1)
-                        ?.some((candidate, index) => {
-                            const candidateRowNumber = index + 2;
-                            return candidateRowNumber !== rowNumber &&
-                                getDate(candidate.getCell(1).value) === newDate &&
-                                getText(candidate.getCell(3).value) === updatedItem;
-                        });
-
-                    if (conflictingSale) {
-                        return res.status(409).json({
-                            success: false,
-                            message: "A sale already exists for that date and item."
-                        });
-                    }
-
-                    // Found the sale
-                    salePrice =
-                        Number(
-                            row.getCell(4).value || 0
-                        );
-
-                    const updatedPrice = newItemPrice ?? salePrice;
-                    const newSaleValue = updatedPrice * newQuantity;
-
-                    row.getCell(1).value = newDate;
-                    row.getCell(2).value = newDate.substring(0, 7);
-                    row.getCell(3).value = updatedItem;
-                    row.getCell(4).value = updatedPrice;
-
-                    row.getCell(5).value =
-                        newQuantity;
-
-                    row.getCell(6).value =
-                        newSaleValue;
-
-                    foundSale = true;
-
-                    break;
-
+            for (let rowNumber = 2; rowNumber <= salesSheet.rowCount; rowNumber++) {
+                const row = salesSheet.getRow(rowNumber);
+                if (getDate(row.getCell(1).value) === originalDate &&
+                    getText(row.getCell(3).value).toLowerCase() === originalItem.toLowerCase()) {
+                    originalRows.push({
+                        row,
+                        rowNumber
+                    });
                 }
-
             }
 
-            if (!foundSale) {
+            if (originalRows.length === 0) {
 
                 return res.status(404).json({
 
@@ -2916,6 +2911,38 @@ app.put(
                 });
 
             }
+
+            const originalRowNumbers = new Set(
+                originalRows.map(match => match.rowNumber)
+            );
+            const conflictingSale = salesSheet.getRows(2, salesSheet.rowCount - 1)
+                ?.some((candidate, index) => {
+                    const candidateRowNumber = index + 2;
+                    return !originalRowNumbers.has(candidateRowNumber) &&
+                        getDate(candidate.getCell(1).value) === newDate &&
+                        getText(candidate.getCell(3).value).toLowerCase() === updatedItem.toLowerCase();
+                });
+
+            if (conflictingSale) {
+                return res.status(409).json({
+                    success: false,
+                    message: "A sale already exists for that date and item."
+                });
+            }
+
+            const targetRow = originalRows[0].row;
+            const salePrice = Number(targetRow.getCell(4).value || 0);
+            const updatedPrice = newItemPrice ?? salePrice;
+            targetRow.getCell(1).value = newDate;
+            targetRow.getCell(2).value = newDate.substring(0, 7);
+            targetRow.getCell(3).value = updatedItem;
+            targetRow.getCell(4).value = updatedPrice;
+            targetRow.getCell(5).value = newQuantity;
+            targetRow.getCell(6).value = updatedPrice * newQuantity;
+
+            originalRows.slice(1).reverse().forEach(match => {
+                salesSheet.spliceRows(match.rowNumber, 1);
+            });
 
             const affectedMonths = new Set([originalDate.substring(0, 7), newDate.substring(0, 7)]);
             for (const month of affectedMonths) {
